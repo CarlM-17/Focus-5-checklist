@@ -155,9 +155,14 @@ async function sheetsGetWithArchives(baseTabAndRange) {
 }
 
 // Add a new sheet (tab) to the workbook
-async function sheetsAddTab(title) {
+async function sheetsAddTab(title, rowCount, columnCount) {
   const tok = await getAccessToken();
-  const body = JSON.stringify({ requests: [{ addSheet: { properties: { title } } }] });
+  // Create with minimum grid to avoid pushing workbook over the 20M cell limit
+  const gridProperties = {
+    rowCount: rowCount || 2,
+    columnCount: columnCount || 14
+  };
+  const body = JSON.stringify({ requests: [{ addSheet: { properties: { title, gridProperties } } }] });
   const resp = await httpsReq({
     hostname: 'sheets.googleapis.com',
     path: `/v4/spreadsheets/${SHEET_ID}:batchUpdate`,
@@ -461,7 +466,7 @@ app.post('/api/archive-old-data', async (req, res) => {
       const rangeSuffix = rangeCols; // e.g. "A2:M"
       const liveRows = await sheetsGet(sourceTab + '!' + rangeSuffix);
       if (!liveRows.length) { report.archived.push({ tab: sourceTab, moved: 0, note:'empty' }); return; }
-      // Partition: keep rows with date >= cutoff; archive rows with date < cutoff
+      // Partition in memory: rows with date < cutoff are to-be-archived
       const toArchiveByMonth = {}; // 'YYYY-MM' -> rows[]
       const indicesToDelete = []; // live row indices (1-based from row 2)
       liveRows.forEach((r, i) => {
@@ -470,26 +475,13 @@ app.post('/api/archive-old-data', async (req, res) => {
         if (date >= cutoffDate) return;
         const ym = date.slice(0, 7); // YYYY-MM
         (toArchiveByMonth[ym] = toArchiveByMonth[ym] || []).push(r);
-        indicesToDelete.push(i + 2); // sheet row number (headerRow is row 1)
+        indicesToDelete.push(i + 2);
       });
       if (!Object.keys(toArchiveByMonth).length) { report.archived.push({ tab: sourceTab, moved: 0, note:'nothing older than cutoff' }); return; }
 
-      // Create (if needed) and append to <sourceTab>_Archive_YYYY-MM
-      for (const ym of Object.keys(toArchiveByMonth).sort()) {
-        const archTab = sourceTab + '_Archive_' + ym;
-        if (!existingTabs.includes(archTab)) {
-          await sheetsAddTab(archTab);
-          existingTabs.push(archTab);
-          // Copy header row to the new archive tab
-          await sheetsBatchUpdateValues([{ range: archTab + '!A1:' + rangeSuffix.split(':')[1].replace(/\d+/,'') + '1', values: [headerRow] }]);
-        }
-        // Append archive rows
-        const appendRange = archTab + '!A1:' + rangeSuffix.split(':')[1].replace(/\d+/,'') + '1';
-        await sheetsAppend(appendRange, toArchiveByMonth[ym]);
-      }
-      // Delete from live tab (highest index first so earlier indices don't shift)
+      // STEP 1: Delete rows from live tab FIRST — frees cells so we can create/grow archive tabs.
+      // Data is safely held in memory in toArchiveByMonth until we finish writing it.
       indicesToDelete.sort((a,b) => b - a);
-      // Batch-delete contiguous ranges
       let start = null, end = null;
       const batches = [];
       for (const idx of indicesToDelete) {
@@ -500,6 +492,21 @@ app.post('/api/archive-old-data', async (req, res) => {
       if (start !== null) batches.push({ start, end });
       for (const b of batches) {
         await sheetsDeleteRows(sourceTab, b.start, b.end);
+      }
+
+      // STEP 2: Now create archive tabs (with minimum grid dimensions) and append archived rows.
+      const colLetter = rangeSuffix.split(':')[1].replace(/\d+/,'');
+      const colCount = headerRow.length;
+      for (const ym of Object.keys(toArchiveByMonth).sort()) {
+        const archTab = sourceTab + '_Archive_' + ym;
+        if (!existingTabs.includes(archTab)) {
+          await sheetsAddTab(archTab, 2, colCount);
+          existingTabs.push(archTab);
+          // Write header row
+          await sheetsBatchUpdateValues([{ range: archTab + '!A1:' + colLetter + '1', values: [headerRow] }]);
+        }
+        // Append archived rows (sheet auto-expands to fit)
+        await sheetsAppend(archTab + '!A1:' + colLetter + '1', toArchiveByMonth[ym]);
       }
       report.archived.push({ tab: sourceTab, moved: indicesToDelete.length, byMonth: Object.fromEntries(Object.entries(toArchiveByMonth).map(([k,v])=>[k,v.length])) });
     }

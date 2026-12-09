@@ -123,6 +123,82 @@ async function sheetsBatchUpdateValues(data) {
   return JSON.parse(resp);
 }
 
+// ---- List all sheet/tab titles in the workbook (used by archive-aware readers) ----
+let _sheetTitlesCache = null, _sheetTitlesCacheTime = 0;
+async function listSheetTitles(force) {
+  if (!force && _sheetTitlesCache && (Date.now() - _sheetTitlesCacheTime) < 60_000) return _sheetTitlesCache;
+  const tok = await getAccessToken();
+  const resp = await httpsReq({
+    hostname: 'sheets.googleapis.com',
+    path: `/v4/spreadsheets/${SHEET_ID}?fields=sheets.properties.title`,
+    method: 'GET',
+    headers: { Authorization: `Bearer ${tok}` },
+  });
+  const j = JSON.parse(resp);
+  const titles = (j.sheets || []).map(s => (s.properties && s.properties.title) || '').filter(Boolean);
+  _sheetTitlesCache = titles; _sheetTitlesCacheTime = Date.now();
+  return titles;
+}
+
+// Archive-aware reader: merges live tab + any <baseTab>_Archive_* tabs for the same range
+async function sheetsGetWithArchives(baseTabAndRange) {
+  const m = baseTabAndRange.match(/^([^!]+)!(.*)$/);
+  if (!m) return sheetsGet(baseTabAndRange);
+  const baseTab = m[1], rangeSuffix = m[2];
+  const titles = await listSheetTitles().catch(() => [baseTab]);
+  const archiveTabs = titles.filter(t => t.startsWith(baseTab + '_Archive_'));
+  const reads = [sheetsGet(baseTab + '!' + rangeSuffix).catch(() => [])];
+  archiveTabs.forEach(t => reads.push(sheetsGet(t + '!' + rangeSuffix).catch(() => [])));
+  const results = await Promise.all(reads);
+  // Flatten in order: live first (so latest ReportID wins), archives after
+  return results.reduce((acc, arr) => acc.concat(arr || []), []);
+}
+
+// Add a new sheet (tab) to the workbook
+async function sheetsAddTab(title) {
+  const tok = await getAccessToken();
+  const body = JSON.stringify({ requests: [{ addSheet: { properties: { title } } }] });
+  const resp = await httpsReq({
+    hostname: 'sheets.googleapis.com',
+    path: `/v4/spreadsheets/${SHEET_ID}:batchUpdate`,
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tok}`, 'Content-Type':'application/json', 'Content-Length': Buffer.byteLength(body) },
+  }, body);
+  _sheetTitlesCache = null;
+  return JSON.parse(resp);
+}
+
+// Delete rows from a sheet given a range like "SheetName!A10:M15" (uses value clear + then a full rewrite is too heavy;
+// so we use batchUpdate with deleteDimension by sheetId). We need the sheetId first.
+async function getSheetId(title) {
+  const tok = await getAccessToken();
+  const resp = await httpsReq({
+    hostname: 'sheets.googleapis.com',
+    path: `/v4/spreadsheets/${SHEET_ID}?fields=sheets.properties`,
+    method: 'GET',
+    headers: { Authorization: `Bearer ${tok}` },
+  });
+  const j = JSON.parse(resp);
+  const s = (j.sheets || []).find(x => x.properties && x.properties.title === title);
+  return s ? s.properties.sheetId : null;
+}
+
+async function sheetsDeleteRows(title, startRow, endRow) {
+  const sheetId = await getSheetId(title);
+  if (sheetId === null) throw new Error('Sheet not found: ' + title);
+  const tok = await getAccessToken();
+  const body = JSON.stringify({
+    requests: [{ deleteDimension: { range: { sheetId, dimension:'ROWS', startIndex: startRow - 1, endIndex: endRow } } }]
+  });
+  const resp = await httpsReq({
+    hostname: 'sheets.googleapis.com',
+    path: `/v4/spreadsheets/${SHEET_ID}:batchUpdate`,
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tok}`, 'Content-Type':'application/json', 'Content-Length': Buffer.byteLength(body) },
+  }, body);
+  return JSON.parse(resp);
+}
+
 // ---------- API ----------
 // ---------- Email-based user accounts (signup / approval / email login) ----------
 function hashPassword(password) {
@@ -363,6 +439,83 @@ app.post('/api/edit-stores', async (req, res) => {
       { range: 'UserAccounts!J' + rowNum, values: [[JSON.stringify(assignedStores)]] }
     ]);
     res.json({ ok:true });
+  } catch (e) { res.status(500).json({ ok:false, error:e.message }); }
+});
+
+// Archive old rows from SKUChecklistData and StoreChecklistData into
+// <baseTab>_Archive_YYYY-MM tabs. Rows older than cutoffDate are moved.
+// Reads still merge these archive tabs automatically via sheetsGetWithArchives.
+app.post('/api/archive-old-data', async (req, res) => {
+  try {
+    const check = await requireRegional(req);
+    if (!check.ok) return res.json(check);
+    const { cutoffDate } = req.body || {};
+    if (!cutoffDate || !/^\d{4}-\d{2}-\d{2}$/.test(cutoffDate)) {
+      return res.json({ ok:false, error:'cutoffDate (YYYY-MM-DD) required. Rows with Date < cutoff will be archived.' });
+    }
+    const report = { cutoff: cutoffDate, archived: [] };
+    const existingTabs = await listSheetTitles(true);
+
+    // Process one source tab: dateColIdx is 0-based column index for the date value
+    async function archiveTab({ sourceTab, rangeCols, dateColIdx, headerRow }) {
+      const rangeSuffix = rangeCols; // e.g. "A2:M"
+      const liveRows = await sheetsGet(sourceTab + '!' + rangeSuffix);
+      if (!liveRows.length) { report.archived.push({ tab: sourceTab, moved: 0, note:'empty' }); return; }
+      // Partition: keep rows with date >= cutoff; archive rows with date < cutoff
+      const toArchiveByMonth = {}; // 'YYYY-MM' -> rows[]
+      const indicesToDelete = []; // live row indices (1-based from row 2)
+      liveRows.forEach((r, i) => {
+        const date = (r[dateColIdx] || '').trim();
+        if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+        if (date >= cutoffDate) return;
+        const ym = date.slice(0, 7); // YYYY-MM
+        (toArchiveByMonth[ym] = toArchiveByMonth[ym] || []).push(r);
+        indicesToDelete.push(i + 2); // sheet row number (headerRow is row 1)
+      });
+      if (!Object.keys(toArchiveByMonth).length) { report.archived.push({ tab: sourceTab, moved: 0, note:'nothing older than cutoff' }); return; }
+
+      // Create (if needed) and append to <sourceTab>_Archive_YYYY-MM
+      for (const ym of Object.keys(toArchiveByMonth).sort()) {
+        const archTab = sourceTab + '_Archive_' + ym;
+        if (!existingTabs.includes(archTab)) {
+          await sheetsAddTab(archTab);
+          existingTabs.push(archTab);
+          // Copy header row to the new archive tab
+          await sheetsBatchUpdateValues([{ range: archTab + '!A1:' + rangeSuffix.split(':')[1].replace(/\d+/,'') + '1', values: [headerRow] }]);
+        }
+        // Append archive rows
+        const appendRange = archTab + '!A1:' + rangeSuffix.split(':')[1].replace(/\d+/,'') + '1';
+        await sheetsAppend(appendRange, toArchiveByMonth[ym]);
+      }
+      // Delete from live tab (highest index first so earlier indices don't shift)
+      indicesToDelete.sort((a,b) => b - a);
+      // Batch-delete contiguous ranges
+      let start = null, end = null;
+      const batches = [];
+      for (const idx of indicesToDelete) {
+        if (start === null) { start = idx; end = idx; continue; }
+        if (idx === start - 1) { start = idx; continue; }
+        batches.push({ start, end }); start = idx; end = idx;
+      }
+      if (start !== null) batches.push({ start, end });
+      for (const b of batches) {
+        await sheetsDeleteRows(sourceTab, b.start, b.end);
+      }
+      report.archived.push({ tab: sourceTab, moved: indicesToDelete.length, byMonth: Object.fromEntries(Object.entries(toArchiveByMonth).map(([k,v])=>[k,v.length])) });
+    }
+
+    // SKUChecklistData: date is col E (index 4), range A2:M, headers needed for new archive tabs
+    await archiveTab({
+      sourceTab: 'SKUChecklistData', rangeCols: 'A2:M', dateColIdx: 4,
+      headerRow: ['Timestamp','ReportID','StoreManager','Store','Date','Slot','Category','Rank','SKU','Description','Status','Remarks','RecordStatus']
+    });
+    // StoreChecklistData: date is col E (index 4), range A2:K
+    await archiveTab({
+      sourceTab: 'StoreChecklistData', rangeCols: 'A2:K', dateColIdx: 4,
+      headerRow: ['Timestamp','AuditID','AreaManager','Store','Date','Slot','Category','Item','Rating','Remarks','RecordStatus']
+    });
+
+    res.json({ ok:true, report });
   } catch (e) { res.status(500).json({ ok:false, error:e.message }); }
 });
 
@@ -655,6 +808,7 @@ function normalizeSlot(raw) {
   return s;
 }
 async function markStoreEdited(auditId, store, date, slot, newId) {
+  // Mutations target live tab only — archived rows are immutable historical records
   const rows = await sheetsGet('StoreChecklistData!A2:K');
   const data = [];
   rows.forEach((r, i) => {
@@ -708,7 +862,7 @@ app.get('/api/store-history', async (req, res) => {
     const store = (req.query.store || '').trim();
     const from = (req.query.from || '').trim();
     const to = (req.query.to || '').trim();
-    const rows = await sheetsGet('StoreChecklistData!A2:K');
+    const rows = await sheetsGetWithArchives('StoreChecklistData!A2:K');
     const map = new Map();
     rows.forEach((r) => {
       if ((r[10] || 'ACTIVE') !== 'ACTIVE') return;
@@ -741,7 +895,7 @@ app.get('/api/store-history', async (req, res) => {
 app.get('/api/store-audit/:id', async (req, res) => {
   try {
     const id = req.params.id;
-    const rows = await sheetsGet('StoreChecklistData!A2:K');
+    const rows = await sheetsGetWithArchives('StoreChecklistData!A2:K');
     const entries = rows.filter((r) => r[1] === id && (r[10] || 'ACTIVE') === 'ACTIVE');
     if (!entries.length) return res.json({ ok: false, error: 'Not found' });
     const meta = { auditId: id, login: entries[0][2], store: entries[0][3], date: entries[0][4], slot: normalizeSlot(entries[0][5]) };
@@ -755,7 +909,7 @@ app.get('/api/store-audit/:id', async (req, res) => {
 app.get('/api/store-compliance', async (req, res) => {
   try {
     const store = (req.query.store || '').trim();
-    const rows = await sheetsGet('StoreChecklistData!A2:K');
+    const rows = await sheetsGetWithArchives('StoreChecklistData!A2:K');
     // per date -> per slot -> {y,total}
     const byDate = {};
     rows.forEach((r) => {
@@ -836,7 +990,7 @@ app.get('/api/store-checks-monitor', async (req, res) => {
       })
       .map((r) => r[4]);
 
-    const data = await sheetsGet('StoreChecklistData!A2:K');
+    const data = await sheetsGetWithArchives('StoreChecklistData!A2:K');
     const rows = data.filter((r) => {
       if ((r[10] || 'ACTIVE') !== 'ACTIVE') return false;
       if (from && (r[4] || '') < from) return false;
@@ -1197,6 +1351,7 @@ app.get('/api/sku-list', async (req, res) => {
 });
 
 async function markSKUEdited(storeMgr, date, newId) {
+  // Mutations target live tab only — archived rows are immutable historical records
   const rows = await sheetsGet('SKUChecklistData!A2:M');
   const data = [];
   rows.forEach((r, i) => {
@@ -1223,7 +1378,7 @@ app.post('/api/sku-submit', async (req, res) => {
     if (date < twoDaysAgo) return res.json({ ok:false, error:'Back-dated checklists are not allowed' });
     // Lock per (store, date, slot): one submission per slot per day per store
     // (shared across co-managers of the same store)
-    const existing = await sheetsGet('SKUChecklistData!A2:M');
+    const existing = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     const alreadyRow = existing.find(r =>
       skuRowRecStatus(r) === 'ACTIVE' &&
       (r[3] || '').trim().toLowerCase() === String(store).trim().toLowerCase() &&
@@ -1253,7 +1408,7 @@ app.get('/api/sku-latest', async (req, res) => {
     const date = (req.query.date || '').trim();
     const slot = (req.query.slot || '').trim().toUpperCase();
     if ((!store && !storeMgr) || !date) return res.json({ ok:false, error:'store (or storeMgr) and date required' });
-    const rows = await sheetsGet('SKUChecklistData!A2:M');
+    const rows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     const filtered = rows.filter(r =>
       skuRowRecStatus(r) === 'ACTIVE' &&
       (store ? (r[3] || '').trim().toLowerCase() === store : (r[2] || '').trim().toLowerCase() === storeMgr) &&
@@ -1276,7 +1431,7 @@ app.get('/api/sku-history', async (req, res) => {
     const from = (req.query.from || '').trim();
     const to = (req.query.to || '').trim();
     if (!store && !storeMgr) return res.json({ ok:false, error:'store (or storeMgr) required' });
-    const rows = await sheetsGet('SKUChecklistData!A2:M');
+    const rows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     const filtered = rows.filter(r =>
       skuRowRecStatus(r) === 'ACTIVE' &&
       (store ? (r[3] || '').trim().toLowerCase() === store : (r[2] || '').trim().toLowerCase() === storeMgr) &&
@@ -1311,7 +1466,7 @@ app.get('/api/sku-history', async (req, res) => {
 // Earliest date with SKUChecklistData activity (used to set the default From date)
 app.get('/api/sku-first-date', async (req, res) => {
   try {
-    const rows = await sheetsGet('SKUChecklistData!A2:M');
+    const rows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     let min = null;
     rows.forEach(r => {
       if ((r[12]||'ACTIVE') !== 'ACTIVE') return;
@@ -1358,7 +1513,7 @@ app.get('/api/sku-compliance-gap', async (req, res) => {
       days.push(d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'));
     }
 
-    const rows = await sheetsGet('SKUChecklistData!A2:M');
+    const rows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     // Build (storeKey, date, slot) presence set
     const submitted = {}; // storeNameLc -> { date|slot }
     rows.forEach(r => {
@@ -1404,7 +1559,7 @@ app.get('/api/sku-rm-monitor', async (req, res) => {
       .map(r => ({ id: String(r[3]||'').trim(), name: (r[4]||'').trim(), area: (r[2]||'').trim() }))
       .filter(s => s.name);
 
-    const skuRows = await sheetsGet('SKUChecklistData!A2:M');
+    const skuRows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
 
     // Pick latest ReportID per (store, slot) for TODAY
     const todayLatest = {};
@@ -1546,7 +1701,7 @@ app.get('/api/sku-detail', async (req, res) => {
     });
 
     const groupOf = (c) => { const u=(c||'').toUpperCase(); return (u==='PORK'||u==='BEEF') ? 'MEAT' : u; };
-    const rows = await sheetsGet('SKUChecklistData!A2:M');
+    const rows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     // Pick latest ReportID per (store, date, slot)
     const latest = {};
     rows.forEach(r => {
@@ -1636,7 +1791,7 @@ app.get('/api/sku-availability', async (req, res) => {
       }
     }
 
-    const rows = await sheetsGet('SKUChecklistData!A2:M');
+    const rows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     // Pick latest ReportID per (storeKey, date, slot)
     const latest = {};
     rows.forEach(r => {
@@ -1723,7 +1878,7 @@ app.get('/api/sku-history-detail', async (req, res) => {
     const from = (req.query.from || '').trim();
     const to = (req.query.to || '').trim();
     if (!store && !storeMgr) return res.json({ ok:false, error:'store (or storeMgr) required' });
-    const rows = await sheetsGet('SKUChecklistData!A2:M');
+    const rows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     const filtered = rows.filter(r =>
       skuRowRecStatus(r) === 'ACTIVE' &&
       (store ? (r[3] || '').trim().toLowerCase() === store : (r[2] || '').trim().toLowerCase() === storeMgr) &&
@@ -1808,7 +1963,7 @@ app.get('/api/review-pending', async (req, res) => {
       .map(r => ({ name: (r[4]||'').trim(), area: r[2] || '', id: String(r[3]||'').trim() }));
 
     // Store Manager SKU Checklist for the date, grouped by (store, slot)
-    const skuRows = await sheetsGet('SKUChecklistData!A2:M');
+    const skuRows = await sheetsGetWithArchives('SKUChecklistData!A2:M');
     const skuBySlot = {};
     skuRows.forEach(r => {
       if ((r[12] || 'ACTIVE') !== 'ACTIVE') return;
@@ -1908,7 +2063,7 @@ app.get('/api/review-monitor', async (req, res) => {
     });
 
     const reviewRows = await sheetsGet('StockReviewData!A2:I');
-    const skuRows    = await sheetsGet('SKUChecklistData!A2:M');
+    const skuRows    = await sheetsGetWithArchives('SKUChecklistData!A2:M');
 
     // Index SKU submissions for date: (store, slot) -> true
     const skuExists = {};
@@ -6988,7 +7143,52 @@ async function loadUserApprovalsTab(){
       <h3 style="margin:0 0 8px;color:#789">Rejected (\${rejected.length})</h3>
       \${rejected.length ? '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="background:#eef"><th style="padding:6px 8px;text-align:left">User</th><th style="padding:6px 8px;text-align:left">Rejected</th></tr></thead><tbody>'+rejRows+'</tbody></table></div>' : '<div class="muted">No rejected accounts.</div>'}
     </div>
+
+    <div class="card" style="border-left:4px solid #e0a020">
+      <h3 style="margin:0 0 6px;color:#1f7a3a">Data Management - Archive Old Rows</h3>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">
+        Google Sheets has a 20M cells workbook limit. When the sheet fills up, submissions fail (400 error). This tool moves rows older than a cutoff date from SKUChecklistData and StoreChecklistData into monthly archive tabs (e.g. <b>SKUChecklistData_Archive_2026-09</b>).
+        Archived data <b>stays visible</b> in dashboards, reports, and exports - reads merge archive tabs automatically.
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-bottom:8px">
+        <div>
+          <label style="font-size:11px;color:#789;display:block">Archive rows older than</label>
+          <input id="archCutoff" type="date" style="padding:7px;border:1px solid #ccc;border-radius:4px;font-size:12px">
+        </div>
+        <button id="archRun" style="padding:9px 16px;background:#e0a020;color:#fff;border:0;border-radius:4px;font-weight:700;cursor:pointer;font-size:12px">Archive Now</button>
+      </div>
+      <div id="archOut" style="font-size:12px;color:#223"></div>
+    </div>
   \`;
+
+  // Default archive cutoff = 90 days ago
+  const _ago = new Date(); _ago.setDate(_ago.getDate() - 90);
+  const _agoStr = _ago.getFullYear()+'-'+String(_ago.getMonth()+1).padStart(2,'0')+'-'+String(_ago.getDate()).padStart(2,'0');
+  if ($('#archCutoff')) $('#archCutoff').value = _agoStr;
+  if ($('#archRun')) $('#archRun').onclick = async () => {
+    const cutoff = $('#archCutoff').value;
+    if (!cutoff) { alert('Pick a cutoff date.'); return; }
+    if (!confirm('Archive ALL rows with date BEFORE '+cutoff+' from SKUChecklistData and StoreChecklistData?\\n\\nThey move to monthly archive tabs. Dashboards still see them. This cannot be undone easily - exports are recommended first.')) return;
+    const btn = $('#archRun'); btn.disabled = true; const orig = btn.textContent; btn.textContent = 'Archiving... may take 30-60s';
+    const out = $('#archOut'); out.innerHTML = '<div style="padding:8px 10px;background:#fff8e1;border-radius:4px;color:#5a4300">Working - do not close this tab.</div>';
+    try {
+      const r = await api('/api/archive-old-data', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ requesterEmail:S.email, requesterUsername:S.manager, cutoffDate: cutoff }) });
+      if (!r.ok) { out.innerHTML = '<div style="padding:8px 10px;background:#fee;color:#c33;border-radius:4px">Failed: '+escapeHtml(r.error||'Unknown error')+'</div>'; return; }
+      let html = '<div style="padding:10px;background:#e8f5ec;border-left:4px solid #1f7a3a;border-radius:4px"><b style="color:#1f7a3a">Archive complete</b><br><br>';
+      (r.report.archived||[]).forEach(a => {
+        html += '<div style="margin-bottom:8px"><b>'+escapeHtml(a.tab)+':</b> ';
+        if (a.moved === 0) html += '<span style="color:#789">'+(a.note||'0 rows moved')+'</span>';
+        else {
+          html += '<span style="color:#1f7a3a;font-weight:700">'+a.moved+' rows moved</span>';
+          if (a.byMonth) { html += '<div style="font-size:11px;color:#789;margin-top:2px">'+Object.entries(a.byMonth).map(([m,n])=>m+': '+n).join(' &middot; ')+'</div>'; }
+        }
+        html += '</div>';
+      });
+      html += '<div style="font-size:11px;color:#789;margin-top:8px">Cutoff: '+escapeHtml(r.report.cutoff)+' &middot; Reports now read live + archive tabs automatically.</div></div>';
+      out.innerHTML = html;
+    } catch (e) { out.innerHTML = '<div style="padding:8px 10px;background:#fee;color:#c33;border-radius:4px">Error: '+escapeHtml(e.message||String(e))+'</div>'; }
+    finally { btn.disabled = false; btn.textContent = orig; }
+  };
 
   document.querySelectorAll('.ua-approve').forEach(b => b.onclick = async () => {
     const email = b.dataset.email;

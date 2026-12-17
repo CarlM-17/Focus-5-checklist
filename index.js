@@ -447,6 +447,83 @@ app.post('/api/edit-stores', async (req, res) => {
   } catch (e) { res.status(500).json({ ok:false, error:e.message }); }
 });
 
+// Auto-archive: silently move rows older than N days when a live tab grows past a threshold.
+// Called before each submission; the 5-minute throttle keeps the row-count probe cheap.
+// Non-fatal: if it errors the submission continues (we may hit the 20M wall, but no worse than before).
+const _archiveState = {}; // sourceTab -> { inProgress: bool, lastCheck: ms }
+const AUTO_ARCHIVE_THRESHOLD_ROWS = 50000; // run only when the live tab is this large
+const AUTO_ARCHIVE_AGE_DAYS = 30;          // archive rows older than this many days
+const AUTO_ARCHIVE_CHECK_INTERVAL_MS = 5 * 60 * 1000; // probe row count at most once per 5 min
+
+const SKU_ARCHIVE_OPTS = {
+  sourceTab: 'SKUChecklistData', rangeCols: 'A2:M', dateColIdx: 4,
+  headerRow: ['Timestamp','ReportID','StoreManager','Store','Date','Slot','Category','Rank','SKU','Description','Status','Remarks','RecordStatus']
+};
+const STORE_ARCHIVE_OPTS = {
+  sourceTab: 'StoreChecklistData', rangeCols: 'A2:K', dateColIdx: 4,
+  headerRow: ['Timestamp','AuditID','AreaManager','Store','Date','Slot','Category','Item','Rating','Remarks','RecordStatus']
+};
+
+async function autoArchiveIfNeeded(opts) {
+  const key = opts.sourceTab;
+  const st = _archiveState[key] = _archiveState[key] || { inProgress: false, lastCheck: 0 };
+  if (st.inProgress) return;
+  const now = Date.now();
+  if (now - st.lastCheck < AUTO_ARCHIVE_CHECK_INTERVAL_MS) return;
+  st.inProgress = true;
+  st.lastCheck = now;
+  try {
+    const liveRows = await sheetsGet(opts.sourceTab + '!' + opts.rangeCols);
+    if (liveRows.length < AUTO_ARCHIVE_THRESHOLD_ROWS) return;
+
+    const cutoffDate = new Date(Date.now() - AUTO_ARCHIVE_AGE_DAYS * 86400 * 1000).toISOString().slice(0, 10);
+    const existingTabs = await listSheetTitles(true);
+
+    const toArchiveByMonth = {};
+    const indicesToDelete = [];
+    liveRows.forEach((r, i) => {
+      const date = (r[opts.dateColIdx] || '').trim();
+      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+      if (date >= cutoffDate) return;
+      const ym = date.slice(0, 7);
+      (toArchiveByMonth[ym] = toArchiveByMonth[ym] || []).push(r);
+      indicesToDelete.push(i + 2);
+    });
+    if (!Object.keys(toArchiveByMonth).length) return;
+
+    // Delete live rows FIRST (frees cells), THEN create archive tabs and append.
+    indicesToDelete.sort((a, b) => b - a);
+    let start = null, end = null;
+    const batches = [];
+    for (const idx of indicesToDelete) {
+      if (start === null) { start = idx; end = idx; continue; }
+      if (idx === start - 1) { start = idx; continue; }
+      batches.push({ start, end }); start = idx; end = idx;
+    }
+    if (start !== null) batches.push({ start, end });
+    for (const b of batches) {
+      await sheetsDeleteRows(opts.sourceTab, b.start, b.end);
+    }
+
+    const colLetter = opts.rangeCols.split(':')[1].replace(/\d+/, '');
+    const colCount = opts.headerRow.length;
+    for (const ym of Object.keys(toArchiveByMonth).sort()) {
+      const archTab = opts.sourceTab + '_Archive_' + ym;
+      if (!existingTabs.includes(archTab)) {
+        await sheetsAddTab(archTab, 2, colCount);
+        existingTabs.push(archTab);
+        await sheetsBatchUpdateValues([{ range: archTab + '!A1:' + colLetter + '1', values: [opts.headerRow] }]);
+      }
+      await sheetsAppend(archTab + '!A1:' + colLetter + '1', toArchiveByMonth[ym]);
+    }
+    console.log('[auto-archive]', opts.sourceTab, 'moved', indicesToDelete.length, 'rows older than', cutoffDate);
+  } catch (e) {
+    console.error('[auto-archive]', opts.sourceTab, 'failed (non-fatal):', e.message);
+  } finally {
+    st.inProgress = false;
+  }
+}
+
 // Archive old rows from SKUChecklistData and StoreChecklistData into
 // <baseTab>_Archive_YYYY-MM tabs. Rows older than cutoffDate are moved.
 // Reads still merge these archive tabs automatically via sheetsGetWithArchives.
@@ -854,6 +931,10 @@ app.post('/api/store-submit', async (req, res) => {
     if (generalNotes && generalNotes.trim()) {
       rows.push([ts, id, login, store, date, slot, 'AUDIT NOTES', 'General Notes', '', generalNotes.trim(), 'ACTIVE']);
     }
+    // Auto-archive before writing: if the live tab is large, move rows older than 30 days
+    // into monthly archive tabs so we never hit the 20M cell workbook limit. Throttled to
+    // at most one probe per 5 min per tab; non-fatal if it errors.
+    await autoArchiveIfNeeded(STORE_ARCHIVE_OPTS);
     // Append the new ACTIVE rows FIRST — only then supersede prior rows. If the append fails,
     // the sheet is left untouched so we never orphan data (old ACTIVE remains, no MISSED).
     await sheetsAppend('StoreChecklistData!A1:K1', rows);
@@ -1403,6 +1484,10 @@ app.post('/api/sku-submit', async (req, res) => {
       e.category || '', String(e.rank || ''), e.sku || '', e.description || '',
       e.status || '', e.remarks || '', 'ACTIVE'
     ]);
+    // Auto-archive before writing: if the live tab is large, move rows older than 30 days
+    // into monthly archive tabs so we never hit the 20M cell workbook limit. Throttled to
+    // at most one probe per 5 min per tab; non-fatal if it errors.
+    await autoArchiveIfNeeded(SKU_ARCHIVE_OPTS);
     await sheetsAppend('SKUChecklistData!A1:M1', rows);
     res.json({ ok:true, reportId: id });
   } catch (e) { res.status(500).json({ ok:false, error:e.message }); }
